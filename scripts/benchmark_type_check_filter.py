@@ -21,10 +21,10 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import libcst as cst
 
-from mutmut.mutation import data
 from mutmut.mutation import file_mutation
 from mutmut.mutation.data import MutantLineSpans
 from mutmut.mutation.file_mutation import mutate_file_contents
@@ -94,7 +94,9 @@ def make_source(functions: int) -> str:
     return "\n".join(parts)
 
 
-def generate(files: int, functions: int, error_fraction: float, deadline: Deadline):
+def generate(
+    files: int, functions: int, error_fraction: float, deadline: Deadline
+) -> tuple[list[TypeCheckingError], dict[str, int], float]:
     if WORK_DIR.exists():
         shutil.rmtree(WORK_DIR)
     package_dir = MUTANTS_DIR / "src" / "bench"
@@ -126,8 +128,7 @@ def generate(files: int, functions: int, error_fraction: float, deadline: Deadli
             stats["files_with_errors"] += 1
         errors.extend(file_errors)
         deadline.check("generation")
-    stats["generate_seconds"] = time.perf_counter() - start
-    return errors, stats
+    return errors, stats, time.perf_counter() - start
 
 
 class _LibcstCollector(cst.CSTVisitor):
@@ -176,11 +177,13 @@ def time_libcst(errors: list[TypeCheckingError], deadline: Deadline) -> tuple[di
 
 def time_filter(errors: list[TypeCheckingError]) -> tuple[float, set[str]]:
     """Time the real filter_mutants_with_type_checker with the type checker stubbed out."""
-    file_mutation.run_type_checker = lambda command: errors  # type: ignore[assignment]
-    file_mutation.config = lambda: SimpleNamespace(type_check_command=["stub"])  # type: ignore[assignment]
-    start = time.perf_counter()
-    skipped = file_mutation.filter_mutants_with_type_checker()
-    return time.perf_counter() - start, set(skipped)
+    with (
+        patch("mutmut.mutation.file_mutation.run_type_checker", lambda command: errors),
+        patch("mutmut.mutation.file_mutation.config", lambda: SimpleNamespace(type_check_command=["stub"])),
+    ):
+        start = time.perf_counter()
+        skipped = file_mutation.filter_mutants_with_type_checker()
+        return time.perf_counter() - start, set(skipped)
 
 
 def peak_rss_mb() -> float:
@@ -197,15 +200,16 @@ def main() -> None:
     parser.add_argument("--skip-libcst", action="store_true", help="skip the comparison with the libcst approach")
     args = parser.parse_args()
     deadline = Deadline(args.deadline)
-    file_mutation.get_mutants_dir = lambda: MUTANTS_DIR  # type: ignore[assignment]
-    data.get_mutants_dir = lambda: MUTANTS_DIR  # type: ignore[assignment]
+    # the script ends after main(), so the patches are never stopped
+    for module in ("mutmut.mutation.file_mutation", "mutmut.mutation.data"):
+        patch(f"{module}.get_mutants_dir", lambda: MUTANTS_DIR).start()
 
-    errors, stats = generate(args.files, args.functions, args.error_fraction, deadline)
+    errors, stats, generate_seconds = generate(args.files, args.functions, args.error_fraction, deadline)
     print(
         f"{args.files} mutated files, {stats['lines']:,} lines, {stats['mutants']:,} mutants, "
         f"{len(errors):,} type errors in {stats['files_with_errors']} files"
     )
-    print(f"  generating mutants (mutate_file_contents): {stats['generate_seconds']:6.2f} s  (for reference)")
+    print(f"  generating mutants (mutate_file_contents): {generate_seconds:6.2f} s  (for reference)")
     print(f"  peak RSS after generation: {peak_rss_mb():.0f} MB")
 
     filter_seconds, skipped = time_filter(errors)
